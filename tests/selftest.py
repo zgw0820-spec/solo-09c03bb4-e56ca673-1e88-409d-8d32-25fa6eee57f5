@@ -23,8 +23,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="lockdrill-test-"))
 DATA_A = TMP / "data_inproc"
+DATA_A2 = TMP / "data_inspect"
 DATA_B = TMP / "data_subproc"
 DATA_A.mkdir()
+DATA_A2.mkdir()
 DATA_B.mkdir()
 
 # Subprocess suite reads configuration from the environment; the in-process
@@ -39,8 +41,10 @@ sys.path.insert(0, str(ROOT))
 import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app import baseline as baseline_mod  # noqa: E402
 from app import database as db  # noqa: E402
 from app import main  # noqa: E402
+from app.inspection import diff_ranges  # noqa: E402
 from app.main import app  # noqa: E402
 
 # Isolate suite A in its own data directory (module-level constants).
@@ -49,7 +53,22 @@ from app.main import app  # noqa: E402
 db.DB_PATH = str(DATA_A / "locks.db")
 main.DATA_DIR = str(DATA_A)
 main.SAMPLE_FILE = str(DATA_A / "sample.bin")
+main.BASELINE_FILE = str(DATA_A / "baseline.bin")
+main.INSPECTION_BLOCK_SIZE = 4096
+main.INSPECTION_BLOCK_DELAY = 0
 SAMPLE_FILE = main.SAMPLE_FILE
+BASELINE_FILE = main.BASELINE_FILE
+
+
+def repoint(data_dir: Path) -> None:
+    """Point the app modules and this test at a fresh data directory."""
+    global SAMPLE_FILE, BASELINE_FILE
+    db.DB_PATH = str(data_dir / "locks.db")
+    main.DATA_DIR = str(data_dir)
+    main.SAMPLE_FILE = str(data_dir / "sample.bin")
+    main.BASELINE_FILE = str(data_dir / "baseline.bin")
+    SAMPLE_FILE = main.SAMPLE_FILE
+    BASELINE_FILE = main.BASELINE_FILE
 
 PASS, FAIL = 0, 0
 
@@ -66,6 +85,24 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 def expect_error(resp, status: int, name: str) -> None:
     check(name, resp.status_code == status, f"got {resp.status_code} {resp.text}")
+
+
+def wait_inspection(c, timeout: float = 30) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = c.get("/api/state").json()
+        if st["inspection_running"] is None:
+            return st["inspections"][0]
+        time.sleep(0.02)
+    raise RuntimeError("inspection did not finish")
+
+
+def run_inspection(c) -> dict:
+    r = c.post("/api/inspect")
+    check("inspection started", r.status_code == 202, r.text)
+    iid = r.json()["id"]
+    wait_inspection(c)
+    return c.get(f"/api/inspect/{iid}").json()
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +192,205 @@ def suite_in_process() -> None:
 
         r = c.post("/api/write", json={"station_id": "A", "start": 0, "length": 16})
         check("reclaimed lock permits writes again", r.status_code == 200, r.text)
+
+
+# ---------------------------------------------------------------------------
+# Suite A2: index inspection, baseline and concurrent trial writes
+# ---------------------------------------------------------------------------
+
+def damaged_byte(path: str, offset: int) -> bytes:
+    """Corrupt a single byte outside any API path (simulated media damage).
+
+    Returns the byte originally present, and stores a value guaranteed to
+    differ from it (the sample file starts full of zeroes, so writing a zero
+    would not be corruption at all).
+    """
+    with open(path, "r+b") as fh:
+        fh.seek(offset)
+        original = fh.read(1)
+        fh.seek(offset)
+        fh.write(b"\x00" if original != b"\x00" else b"\xff")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return original
+
+
+def read_span(path: str, start: int, length: int) -> bytes:
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        return fh.read(length)
+
+
+def suite_inspection() -> None:
+    print("== Suite A2: inspection, baseline, concurrent writes ==")
+
+    # --- diff helper: contiguous runs in absolute coordinates ---------------
+    d = diff_ranges(b"abc", b"abc", 4096)
+    check("diff helper: identical block -> no ranges", d == [], str(d))
+    d = diff_ranges(b"abXde", b"abcde", 4096)
+    check("diff helper: one changed byte -> one range",
+          d == [{"start": 4098, "end": 4099, "length": 1}], str(d))
+    d = diff_ranges(b"XbcYe", b"abcde", 4096)
+    check("diff helper: two runs -> two ranges",
+          [(r["start"], r["end"]) for r in d] == [(4096, 4097), (4099, 4100)],
+          str(d))
+
+    # Fresh data directory: no locks exist, so the restart hook does not open
+    # a grace period.
+    repoint(DATA_A2)
+    with TestClient(app) as c:
+        st = c.get("/api/state").json()
+        sf = st["sample_file"]
+        check("baseline exists on first enable", sf["baseline_size"] == sf["size"],
+              str(sf))
+        check("baseline remembers its creation time",
+              sf["baseline_created_at"] is not None, str(sf))
+        check("first enable starts from a clean sample",
+              read_span(SAMPLE_FILE, 0, main.SAMPLE_FILE_SIZE)
+              == read_span(BASELINE_FILE, 0, main.SAMPLE_FILE_SIZE))
+
+        # --- clean inspection -------------------------------------------------
+        d = run_inspection(c)
+        check("clean scan completes", d["status"] == "completed", str(d))
+        check("clean scan has no mismatching block", d["mismatch_blocks"] == 0)
+        check("clean scan keeps no findings", d["findings"] == [], str(d))
+
+        # --- simulated single-byte corruption at block 3 ----------------------
+        B = main.INSPECTION_BLOCK_SIZE
+        original_byte = damaged_byte(SAMPLE_FILE, 3 * B + 17)
+        d = run_inspection(c)
+        check("one corrupted byte -> exactly one mismatching block",
+              d["mismatch_blocks"] == 1, str(d))
+        check("finding names block 3", d["findings"][0]["block_index"] == 3, str(d))
+        check("block range reported is [12288, 16384)",
+              (d["findings"][0]["start"], d["findings"][0]["end"]) == (3 * B, 4 * B),
+              str(d["findings"][0]))
+        check("exact corrupt byte reported",
+              [(r["start"], r["end"]) for r in d["findings"][0]["diff_ranges"]]
+              == [(3 * B + 17, 3 * B + 18)], str(d["findings"][0]))
+
+        # --- trial write inside the already-damaged block ---------------------
+        # Station locks the whole block, writes a span that does not include
+        # the corrupted byte.  The baseline updates only for the written
+        # span, so the pre-existing damage must still be reported.
+        r = c.post("/api/locks", json={"station_id": "D", "start": 3 * B,
+                                       "length": B})
+        check("station D locks damaged block", r.status_code == 201, r.text)
+        lid = r.json()["id"]
+        r = c.post("/api/write", json={"station_id": "D", "start": 3 * B + 100,
+                                       "length": 50, "pattern": "Q"})
+        check("partial trial write in damaged block succeeds", r.status_code == 200,
+              r.text)
+        check("response names the baseline span",
+              r.json()["baseline_updated"] == [3 * B + 100, 3 * B + 150],
+              str(r.json()))
+        check("sample bytes landed",
+              read_span(SAMPLE_FILE, 3 * B + 100, 50) == b"Q" * 50)
+        check("baseline updated only for written bytes",
+              read_span(BASELINE_FILE, 3 * B + 100, 50) == b"Q" * 50)
+        check("baseline keeps the pre-damage byte at the corrupted offset",
+              read_span(BASELINE_FILE, 3 * B + 17, 1) == original_byte
+              and read_span(SAMPLE_FILE, 3 * B + 17, 1) != original_byte,
+              f"baseline={read_span(BASELINE_FILE, 3 * B + 17, 1)!r} "
+              f"sample={read_span(SAMPLE_FILE, 3 * B + 17, 1)!r}")
+        d = run_inspection(c)
+        check("same block still reported after local trial write",
+              d["mismatch_blocks"] == 1
+              and d["findings"][0]["block_index"] == 3, str(d))
+        check("only the old damage range remains",
+              [(r["start"], r["end"]) for r in d["findings"][0]["diff_ranges"]]
+              == [(3 * B + 17, 3 * B + 18)], str(d["findings"][0]))
+
+        # --- refused trial write leaves baseline unchanged --------------------
+        before = read_span(BASELINE_FILE, 0, main.SAMPLE_FILE_SIZE)
+        expect_error(
+            c.post("/api/write", json={"station_id": "E", "start": 5000,
+                                       "length": 10, "pattern": "E"}),
+            403, "trial write without lock refused",
+        )
+        after = read_span(BASELINE_FILE, 0, main.SAMPLE_FILE_SIZE)
+        check("failed trial write leaves baseline byte-identical",
+              before == after)
+        st = c.get("/api/state").json()
+        check("failed attempt is still in the audit trail (not rolled back)",
+              st["recent_write_attempts"][0]["success"] == 0
+              and st["recent_write_attempts"][0]["station_id"] == "E", str(st))
+
+        # --- a write outside the damaged block repairs its own block ----------
+        r = c.post("/api/locks", json={"station_id": "F", "start": 2 * B,
+                                       "length": B})
+        check("station F locks a clean block", r.status_code == 201, r.text)
+        fid = r.json()["id"]
+        r = c.post("/api/write", json={"station_id": "F", "start": 2 * B,
+                                       "length": 10, "pattern": "F"})
+        check("write to clean block succeeds", r.status_code == 200, r.text)
+        c.post(f"/api/locks/{fid}/release", json={"station_id": "F"})
+
+        # --- restart keeps the saved baseline (damage not absorbed) -----------
+        # If startup recopied the sample file, the corrupt byte would become
+        # the new "truth" and the next scan would be clean.  It must not.
+        from app.main import on_startup
+        on_startup()
+        st = c.get("/api/state").json()
+        d = run_inspection(c)
+        check("restart reuses saved baseline; damage still reported",
+              d["mismatch_blocks"] == 1
+              and [(r["start"], r["end"]) for r in d["findings"][0]["diff_ranges"]]
+              == [(3 * B + 17, 3 * B + 18)], str(d))
+        check("baseline size unchanged across restart",
+              st["sample_file"]["baseline_size"] == main.SAMPLE_FILE_SIZE)
+        check("restart did not recopy the sample into the baseline",
+              read_span(BASELINE_FILE, 3 * B + 17, 1) == original_byte)
+
+        # --- concurrent inspection and trial write ---------------------------
+        # Pacing after each block's read lock gives the writer a wide window;
+        # the write must complete while the scan is still running, and the
+        # scan must not observe a half-written block.
+        # The restart moved station D's held lock to reclaimable and opened a
+        # grace period; reclaim it so applications work again.
+        r = c.post(f"/api/locks/{lid}/reclaim", json={"station_id": "D"})
+        check("reclaim after restart for concurrency phase", r.status_code == 200,
+              r.text)
+        main.INSPECTION_BLOCK_DELAY = 0.02
+        c.post("/api/locks", json={"station_id": "G", "start": 5 * B, "length": B})
+        r = c.post("/api/inspect")
+        check("paced inspection starts", r.status_code == 202, r.text)
+        iid = r.json()["id"]
+        time.sleep(0.1)
+        st = c.get("/api/state").json()
+        check("scan is still running when the write is attempted",
+              st["inspection_running"] is not None, str(st["inspection_running"]))
+        t0 = time.time()
+        r = c.post("/api/write", json={"station_id": "G", "start": 5 * B + 1,
+                                       "length": 4094, "pattern": "G"})
+        elapsed = time.time() - t0
+        st = c.get("/api/state").json()
+        check("trial write succeeds during a running inspection",
+              r.status_code == 200, r.text)
+        check("trial write did not wait for the whole scan",
+              elapsed < 1.0, f"took {elapsed:.2f}s")
+        check("scan was still incomplete when the write returned",
+              st["inspection_running"] is not None,
+              str(st["inspection_running"]))
+        wait_inspection(c)
+        got = c.get(f"/api/inspect/{iid}").json()
+        check("paced scan completed", got["status"] == "completed", str(got))
+        # Block 5: byte 5B+0 was never written (still 0 == baseline), bytes
+        # 5B+1..5B+4095 were written and baseline-updated -> clean block.
+        check("interleaved write leaves its block consistent (no false finding)",
+              all(f["block_index"] != 5 for f in got["findings"]), str(got["findings"]))
+        check("only the standing block-3 damage is reported",
+              got["mismatch_blocks"] == 1, str(got))
+
+        # --- baseline size mismatch is refused, never silently rebuilt -------
+        with open(BASELINE_FILE, "ab") as fh:
+            fh.write(b"\x00")
+        r = c.post("/api/inspect")
+        check("size-mismatched baseline refuses inspection",
+              r.status_code == 409, r.text)
+        with open(BASELINE_FILE, "r+b") as fh:
+            fh.truncate(main.SAMPLE_FILE_SIZE)
+        main.INSPECTION_BLOCK_DELAY = 0
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +555,7 @@ def suite_subprocess() -> None:
 
 if __name__ == "__main__":
     suite_in_process()
+    suite_inspection()
     suite_subprocess()
     print(f"\n{('ALL GREEN' if FAIL == 0 else 'FAILURES PRESENT')}: {PASS} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)

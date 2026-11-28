@@ -22,8 +22,8 @@ DB_PATH = os.environ.get("LOCK_DB_PATH", "/data/locks.db")
 _write_lock = threading.RLock()
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+def _connect(db_path: str | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path or DB_PATH, timeout=10, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -32,9 +32,9 @@ def _connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def get_conn() -> Iterator[sqlite3.Connection]:
+def get_conn(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
     """Read connection: each request gets its own connection."""
-    conn = _connect()
+    conn = _connect(db_path)
     try:
         yield conn
     finally:
@@ -42,10 +42,10 @@ def get_conn() -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
-def transaction() -> Iterator[sqlite3.Connection]:
+def transaction(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
     """Serialized immediate-write transaction (BEGIN IMMEDIATE)."""
     with _write_lock:
-        conn = _connect()
+        conn = _connect(db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -84,6 +84,31 @@ CREATE TABLE IF NOT EXISTS write_attempts (
     reason     TEXT,
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS inspections (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    block_size     INTEGER NOT NULL,
+    status         TEXT NOT NULL CHECK (status IN ('running', 'completed', 'cancelled', 'interrupted', 'failed')),
+    total_blocks   INTEGER NOT NULL,
+    blocks_scanned INTEGER NOT NULL DEFAULT 0,
+    mismatch_blocks INTEGER NOT NULL DEFAULT 0,
+    started_at     REAL NOT NULL,
+    finished_at    REAL,
+    error          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_inspections_status ON inspections(status);
+
+CREATE TABLE IF NOT EXISTS inspection_findings (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    inspection_id INTEGER NOT NULL REFERENCES inspections(id) ON DELETE CASCADE,
+    block_index   INTEGER NOT NULL,
+    start         INTEGER NOT NULL,
+    end           INTEGER NOT NULL,
+    length        INTEGER NOT NULL,
+    diff_ranges   TEXT NOT NULL,
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_findings_inspection ON inspection_findings(inspection_id, block_index);
 """
 
 

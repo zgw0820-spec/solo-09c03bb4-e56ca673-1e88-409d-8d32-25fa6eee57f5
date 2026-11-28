@@ -4,7 +4,9 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data \
     LOCK_DB_PATH=/data/locks.db \
-    SAMPLE_FILE=/data/sample.bin
+    SAMPLE_FILE=/data/sample.bin \
+    BASELINE_FILE=/data/baseline.bin \
+    INSPECTION_BLOCK_SIZE=4096
 
 WORKDIR /srv
 

@@ -117,6 +117,28 @@
       <tbody id="attempts"><tr><td colspan="5" class="muted">暂无记录</td></tr></tbody>
     </table>
   </section>
+
+  <section class="card">
+    <div class="toolbar">
+      <h2 style="margin:0">作业索引巡检（按块比对样例文件与基准）</h2>
+      <button id="inspectBtn" type="button">发起巡检</button>
+      <span class="muted" id="inspectStatus"></span>
+    </div>
+    <p class="muted">首次启用时保存样例文件现有字节为基准；重启沿用已保存的基准。
+      试写成功只把本次写入的字节同步进基准，失败则基准不变；同块未写处的旧损坏仍会被巡检报出。</p>
+    <table>
+      <thead><tr><th>巡检</th><th>状态</th><th>进度</th><th>失配块</th><th>开始</th></tr></thead>
+      <tbody id="inspections"><tr><td colspan="5" class="muted">暂无巡检</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="findingsCard" style="display:none">
+    <h2>当前巡检失配块字节范围</h2>
+    <table>
+      <thead><tr><th>块</th><th>块区间</th><th>失配字节范围</th></tr></thead>
+      <tbody id="findings"></tbody>
+    </table>
+  </section>
 </main>
 <div id="msg"></div>
 
@@ -177,7 +199,46 @@ async function refresh() {
       <td class="${a.success ? "ok" : "fail"}">${a.success ? "成功" : "拒绝"}</td>
       <td>${esc(a.reason || "")}</td>
     </tr>`).join("") : '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+
+  const running = st.inspection_running;
+  $("#inspectStatus").textContent = running
+    ? `巡检 #${running.id} 进行中：${running.blocks_scanned}/${running.total_blocks} 块 · 失配 ${running.mismatch_blocks} 块`
+    : `块大小 ${st.inspection_block_size} B · 最近巡检无进行中任务`;
+  $("#inspectBtn").disabled = !!running;
+  $("#inspections").innerHTML = st.inspections.length ? st.inspections.map(i => `
+    <tr>
+      <td>#${i.id}</td>
+      <td>${i.status}</td>
+      <td>${i.blocks_scanned}/${i.total_blocks} 块 · ${(i.progress * 100).toFixed(1)}%</td>
+      <td class="${i.mismatch_blocks ? "fail" : "ok"}">${i.mismatch_blocks}</td>
+      <td>${fmtTime(i.started_at)}</td>
+    </tr>`).join("") : '<tr><td colspan="5" class="muted">暂无巡检</td></tr>';
+
+  const latest = st.inspections[0];
+  if (latest) showFindings(latest.id).catch(() => {});
 }
+
+async function showFindings(id) {
+  const d = await api(`/api/inspect/${id}`, null, "GET");
+  if (d.findings.length) {
+    $("#findingsCard").style.display = "";
+    $("#findings").innerHTML = d.findings.map(f => `
+      <tr><td>#${f.block_index}</td>
+      <td>[${f.start}, ${f.end})</td>
+      <td>${f.diff_ranges.map(r => `[${r.start}, ${r.end}) · ${r.length} B`).map(esc).join("；")}</td>
+    </tr>`).join("");
+  } else {
+    $("#findingsCard").style.display = "none";
+  }
+}
+
+$("#inspectBtn").addEventListener("click", async () => {
+  try {
+    const d = await api("/api/inspect", {});
+    toast(`巡检 #${d.id} 已启动：共 ${d.total_blocks} 块，每块 ${d.block_size} B`);
+    refresh();
+  } catch (_) { /* toast already shown */ }
+});
 
 window.quick = async (action, lockId) => {
   const station = $("#acqForm").station_id.value || "station-A";

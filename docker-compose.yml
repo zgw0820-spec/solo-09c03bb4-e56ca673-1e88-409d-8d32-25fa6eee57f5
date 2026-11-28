@@ -12,6 +12,11 @@ services:
       DATA_DIR: /data
       LOCK_DB_PATH: /data/locks.db
       SAMPLE_FILE: /data/sample.bin
+      BASELINE_FILE: /data/baseline.bin
+      # Index inspection granularity and optional per-block pacing (seconds)
+      # after the read lock is released; 0 keeps full-speed scans.
+      INSPECTION_BLOCK_SIZE: "4096"
+      INSPECTION_BLOCK_DELAY: "0"
     volumes:
       - lockdata:/data
     # No auto-restart: restarts are exercised explicitly via
